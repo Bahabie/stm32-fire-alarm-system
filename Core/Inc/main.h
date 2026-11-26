@@ -1,0 +1,13 @@
+#ifndef MAIN_H
+#define MAIN_H
+
+#ifndef SIMULATION_MODE
+#include "stm32f4xx_hal.h"
+#endif
+
+#include "board_config.h"
+#include "fire_alarm.h"
+
+void Error_Handler(void);
+
+#endif /* MAIN_H */

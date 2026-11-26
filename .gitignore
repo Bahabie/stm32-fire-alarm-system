@@ -1,0 +1,12 @@
+# Build artifacts
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.out
+
+# macOS metadata
+.DS_Store
