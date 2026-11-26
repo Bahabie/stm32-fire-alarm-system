@@ -28,6 +28,9 @@ Sistem iki katmanli olarak tasarlanmistir:
 
 ```text
 .
+├── .github/
+│   └── workflows/
+│       └── ci.yml               # GitHub Actions CI is akisi (make test ve make sim dogrulamasi)
 ├── Core/
 │   ├── Inc/
 │   │   ├── board_config.h       # Pin makrolari, ADC, esik, TIM2 ve debounce sabitleri
@@ -45,6 +48,7 @@ Sistem iki katmanli olarak tasarlanmistir:
 │   └── test_fire_alarm.c        # Sinir deger, guvenlik ve FSM gecis birim test paketi
 ├── Makefile                     # Paylasimli fire_alarm.o ile make test, make sim, make clean
 ├── .gitignore
+├── LICENSE                      # Telif hakki ve kullanim kosullari (All Rights Reserved)
 └── README.md
 ```
 
