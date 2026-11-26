@@ -44,8 +44,7 @@
 
 #define USART2_TX_GPIO_Port         GPIOA
 #define USART2_TX_Pin               GPIO_PIN_2
-#define USART2_RX_GPIO_Port         GPIOA
-#define USART2_RX_Pin               GPIO_PIN_3
+/* PA3 (USART2_RX) intentionally unused: USART2 operates in TX-only mode. */
 
 #define ALARM_LED_GPIO_Port         GPIOB
 #define ALARM_LED_Pin               GPIO_PIN_0

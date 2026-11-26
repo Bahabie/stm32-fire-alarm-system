@@ -12,9 +12,9 @@
 #define FAULT_ADC_READ      (1U << 2)
 
 typedef enum {
-    FIRE_STATE_NORMAL = 0,
-    FIRE_STATE_ALARM  = 1,
-    FIRE_STATE_FAULT  = 2
+    FIRE_STATE_NORMAL = 0x5AU,
+    FIRE_STATE_ALARM  = 0xA5U,
+    FIRE_STATE_FAULT  = 0x3CU
 } fire_alarm_state_t;
 
 typedef enum {
@@ -61,6 +61,7 @@ fire_reset_result_t fire_alarm_try_reset(fire_alarm_ctx_t *ctx,
                                          const fire_sensor_input_t *current_input);
 
 const char *fire_alarm_state_to_str(fire_alarm_state_t state);
+const char *fire_alarm_reset_event_to_str(fire_reset_result_t res);
 int fire_alarm_format_telemetry(const fire_alarm_ctx_t *ctx,
                                 uint32_t elapsed_sec,
                                 char *buf,

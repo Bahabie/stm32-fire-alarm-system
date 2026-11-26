@@ -7,13 +7,20 @@ STM32F407 / STM32F446 (SYSCLK = 84 MHz) hedef alinarak gelistirilmis, donanimdan
 Sistem iki katmanli olarak tasarlanmistir:
 
 1. **Donanimdan Bagimsiz Is Mantigi (`Core/Inc/fire_alarm.h`, `Core/Src/fire_alarm.c`)**:
-   - Herhangi bir STM32 HAL basligina bagimli olmayan, dinamik bellek (`malloc`/`free`) ve kayan nokta (`float`/`double`) kullanmayan saf C11 durum makinesidir.
-   - Ayni kaynak dosya hem hedef mikrodenetleyicide hem de bilgisayar uzerindeki birim test ve simulasyon hedeflerinde degisiklik olmadan derlenir.
+   - Herhangi bir STM32 HAL basligina ve `<stdio.h>` kutuphanesine bagimli olmayan, dinamik bellek (`malloc`/`free`) ve kayan nokta (`float`/`double`) kullanmayan saf C11 durum makinesidir.
+   - Telemetri dizgesi sifir `<stdio.h>` kullanan sinirli tamsayi formatlayicisi ile uretilir; tampon tasmasi/kirpilmasi durumunda `-1` doner ve `-0.9 C .. -0.1 C` araliginda eksi isaretini korur.
+   - `fire_alarm_state_t` durumlari yuksek Hamming mesafeli sabitlerle kodlanmistir (`NORMAL = 0x5A`, `ALARM = 0xA5`, `FAULT = 0x3C`); bozuk durum tespiti halinde sistem guvenli sekilde `FIRE_STATE_FAULT` durumuna gecer.
+   - `board_config.h` sayisal sabitleri (ADC live-zero sinirlari, duman mV araligi, telemetri tampon boyutu ve TIM2 1 Hz bolme hesabi) C11 `_Static_assert` ile derleme zamaninda dogrulanir.
+   - Ayni kaynak dosya (`fire_alarm.c`) hem hedef mikrodenetleyicide hem de bilgisayar uzerindeki birim test ve simulasyon hedeflerinde degisiklik olmadan derlenir.
 2. **STM32F4 HAL Surucu ve Kesme Katmani (`Core/Src/main.c`, `Core/Src/stm32f4xx_it.c`, `Core/Src/stm32f4xx_hal_msp.c`)**:
    - `SYSCLK = 84 MHz` ic osilator (`HSI = 16 MHz`, `PLLM = 16`, `PLLN = 336`, `PLLP = 4`, `AHB = /1`, `APB1 = /2`, `APB2 = /1`) ile yapilandirilmistir; bu sayede STM32F407 ve STM32F446 kartlarinda harici kristal farkliliklarindan bagimsiz ayni saat agaci elde edilir.
-   - `TIM2` Update Interrupt (`HAL_TIM_PeriodElapsedCallback`) ve `PC13` EXTI dusen kenar kesmesi (`HAL_GPIO_EXTI_Callback`) icinde yalnizca `volatile` bayraklar set edilir. ADC okuma, durum makinesi degerlendirmesi, GPIO guncelleme ve UART telemetri gonderimi ana `while (1)` dongusunde yurutulur.
-   - Reset butonu icin `HAL_GetTick()` uzerinden 50 ms yazilimsal ark onleme (debounce) uygulanir; isaretsiz cikarma (`(uint32_t)(now - last_tick) >= 50U`) 32-bit sayac tasmasina karsi guvenlidir.
-   - `ALARM` durumu kilitlidir (latched) ve `FAULT` durumuna gore onceliklidir: aktif yangin sirasinda bir sensor kablosunun kopmasi alarm cikislarini kapatmaz; ariza `fault_mask` ve `Fault LED` uzerinden bildirilir. Reset butonuna basildiginda taze ADC okumasi yapilarak sistemin `ALARM`, `NORMAL` veya `FAULT` durumuna gecisine karar verilir.
+   - `TIM2` Update Interrupt (`HAL_TIM_PeriodElapsedCallback`) ve `PC13` EXTI dusen kenar kesmesi (`HAL_GPIO_EXTI_Callback`) icinde yalnizca `volatile` bayraklar set edilir. ADC okuma, durum makinesi degerlendirmesi, GPIO guncelleme ve tek cagrili sinirli `UART_SendBytes()` telemetri gonderimi ana `while (1)` dongusunde yurutulur.
+   - Reset butonu icin `HAL_GetTick()` uzerinden 50 ms isaretsiz tasma guvenli ark onleme (debounce) uygulanir; gecerli tetiklemede `EXTI15_10_IRQn` kesmesi maskelenir ve 50 ms dolunca ana dongude bekleyen EXTI/NVIC bayraklari temizlenerek yeniden etkinlestirilir. `SysTick_IRQn` onceligi `0` olarak sabitlenir ve `EXTI15_10_IRQn` ancak `fire_alarm_init()` ve `Outputs_Apply()` sonrasinda acilir.
+   - Ana `while (1)` dongusu bekleyen kesme bayragi olmadiginda kesme guvenli `__disable_irq() / __DSB() / __WFI() / __enable_irq()` blogu ile Sleep moduna girerek bosta guc tuketimini azaltir.
+   - `USART2` yalnizca gonderim (`UART_MODE_TX`) modunda, `PA2` dusuk slew-rate (`GPIO_SPEED_FREQ_LOW`) ile calisir; `PA3` kullanilmaz.
+   - `Error_Handler()` ve 5 Cortex-M hata isleyicisi (`NMI`, `HardFault`, `MemManage`, `BusFault`, `UsageFault`), dogrudan register erisimiyle `GPIOB` saatini acip `PB2` (`FAULT_LED`) cikisini yuksek yapan ortak `Fault_Trap()` fonksiyonunu cagirir.
+   - Tek sensor arizasi saglam sensoru kor etmez: en az bir sensor gecerliyse yangin esigi degerlendirilmeye devam eder ve 3 ardisik olcumde `ALARM` olusur. Yalnizca ADC okuma hatasi veya her iki sensorun birden arizali olmasi durumunda algilama durur ve `streak = 0` olur.
+   - `ALARM` durumu kilitlidir (latched) ve `FAULT` durumuna gore onceliklidir. Reset mekanizmasi fail-closed calisir: `NULL` girdi, ADC hatasi veya her iki sensorun birden arizali olmasi (toplam korluk) durumunda alarm susturulmaz (`FIRE_RESET_REJECTED_CONDITION_ACTIVE`). En az bir saglam sensor esik altindayken digeri arizaliysa reset sonrasi `FAULT` durumuna gecilir; tum kosullar ve arizalar temizse `NORMAL` durumuna donulur.
 
 ## Proje Klasor Yapisi
 
@@ -23,34 +30,34 @@ Sistem iki katmanli olarak tasarlanmistir:
 │   ├── Inc/
 │   │   ├── board_config.h       # Pin makrolari, ADC, esik, TIM2 ve debounce sabitleri
 │   │   ├── fire_alarm.h         # Saf C11 FSM, ariza maskesi ve telemetri arayuzu
-│   │   ├── main.h               # HAL/SIMULATION_MODE baslik koprusu
+│   │   ├── main.h               # HAL/SIMULATION_MODE baslik koprusu ve Fault_Trap bildirimi
 │   │   └── stm32f4xx_it.h       # Kesme isleyici bildirimleri
 │   └── Src/
-│       ├── fire_alarm.c         # Saf C11 donusum, hata tespiti, FSM ve reset mantigi
-│       ├── main.c               # HAL baslatma, callback'ler, ana dongu ve SIMULATION_MODE
-│       ├── stm32f4xx_hal_msp.c  # ADC1, TIM2, USART2 icin GPIO ve NVIC MSP yapilandirmasi
-│       └── stm32f4xx_it.c       # SysTick, TIM2 ve EXTI15_10 IRQ yonlendirmeleri
+│       ├── fire_alarm.c         # Saf C11 donusum, hata tespiti, FSM, reset ve sifir-stdio formatlayici
+│       ├── main.c               # HAL baslatma, EXTI maskeleme, __WFI() ana dongusu ve Fault_Trap
+│       ├── stm32f4xx_hal_msp.c  # ADC1, TIM2, USART2 (TX-only) GPIO ve NVIC MSP yapilandirmasi
+│       └── stm32f4xx_it.c       # Fault_Trap yonlendirmeleri, SysTick, TIM2 ve EXTI15_10 IRQ
 ├── Sim/
 │   └── sim_main.c               # 13 adimlik uctan uca donanimsiz senaryo simulatoru
 ├── Tests/
-│   └── test_fire_alarm.c        # Sinir deger ve FSM gecis birim test paketi
-├── Makefile                     # make test, make sim, make clean hedefleri
+│   └── test_fire_alarm.c        # Sinir deger, guvenlik ve FSM gecis birim test paketi
+├── Makefile                     # Paylasimli fire_alarm.o ile make test, make sim, make clean
 ├── .gitignore
 └── README.md
 ```
 
 ## Pin ve Cevre Birimi Tablosu
 
-| Pin  | Cevre Birimi / Mod              | Yon    | Islev                                            |
-|------|---------------------------------|--------|--------------------------------------------------|
-| PA0  | ADC1_IN0 (Analog, No Pull)      | Giris  | Duman sensoru analog girisi (0-3.3 V, 12-bit)    |
-| PA1  | ADC1_IN1 (Analog, No Pull)      | Giris  | TMP36 sicaklik sensoru analog girisi (12-bit)    |
-| PA2  | USART2_TX (AF7, Push-Pull)      | Cikis  | UART telemetri gonderimi (115200 bps, 8N1)       |
-| PA3  | USART2_RX (AF7, Pull-Up)        | Giris  | UART alim hatti                                  |
-| PB0  | GPIO Output (Push-Pull, Low)    | Cikis  | Alarm LED (`HIGH` = ALARM aktif)                 |
-| PB1  | GPIO Output (Push-Pull, Low)    | Cikis  | Buzzer (`HIGH` = ALARM aktif)                    |
-| PB2  | GPIO Output (Push-Pull, Low)    | Cikis  | Fault LED (opsiyonel, `HIGH` = sensor/ADC ariza) |
-| PC13 | EXTI13 (Falling Edge, Pull-Up)  | Giris  | Harici Reset butonu (50 ms yazilimsal debounce)  |
+| Pin  | Cevre Birimi / Mod                  | Yon    | Islev                                             |
+|------|-------------------------------------|--------|---------------------------------------------------|
+| PA0  | ADC1_IN0 (Analog, No Pull)          | Giris  | Duman sensoru analog girisi (0-3.3 V, 12-bit)     |
+| PA1  | ADC1_IN1 (Analog, No Pull)          | Giris  | TMP36 sicaklik sensoru analog girisi (12-bit)     |
+| PA2  | USART2_TX (AF7, Push-Pull, Low Spd) | Cikis  | UART telemetri gonderimi (115200 bps, 8N1, TX-only)|
+| PA3  | Kullanilmiyor (Analog / High-Z)     | -      | Kullanilmiyor (USART2 yalnizca TX modunda)        |
+| PB0  | GPIO Output (Push-Pull, Low)        | Cikis  | Alarm LED (`HIGH` = ALARM aktif)                  |
+| PB1  | GPIO Output (Push-Pull, Low)        | Cikis  | Buzzer (`HIGH` = ALARM aktif)                     |
+| PB2  | GPIO Output (Push-Pull, Low)        | Cikis  | Fault LED (`HIGH` = sensor/ADC ariza veya Fault_Trap)|
+| PC13 | EXTI13 (Falling Edge, Pull-Up)      | Giris  | Harici Reset butonu (50 ms debounce + EXTI maske) |
 
 ## TIM2 1 Saniye Periyot Hesabi
 
@@ -100,27 +107,31 @@ Gecerli ADC araligi `[200 .. 3900]` (~161 mV .. ~3143 mV) olarak tanimlanmistir.
 ## Sonlu Durum Makinesi (FSM) Diyagrami
 
 ```text
-                 sensor arizasi (ADC<200, ADC>3900, okuma hatasi)
-                 [streak = 0]
-               +---------------------------------------------------+
-               |                                                   v
+                 tek/cift sensor arizasi veya bozuk durum
+                 (cift ariza / ADC hatasi: streak = 0;
+                  tek arizada saglam sensor esik ustuyse streak++)
+               +----------------------------------------------------+
+               |                                                    v
          +------------+                                      +-----------+
    +---->|   NORMAL   |<-------------------------------------|   FAULT   |
-   |     | LED=0 BUZ=0|   tum sensorler gecerli araliga      | LED=0     |
-   |     | FLT=0      |   dondu (fault_mask == 0x00)         | BUZ=0     |
+   |     | (0x5A)     |   tum sensorler gecerli araliga      | (0x3C)    |
+   |     | LED=0 BUZ=0|   dondu (fault_mask == 0x00)         | LED=0     |
+   |     | FLT=0      |                                      | BUZ=0     |
    |     +------------+                                      | FLT=1     |
    |       ^  |  |                                           +-----------+
-   |       |  |  +--- esik asildi (1/3, 2/3): streak++             ^
-   |       +--+       esik alti: streak = 0                        |
-   |          |                                                    |
-   |          | esik asildi (3/3 ardisik)                          |
-   |          v                                                    |
-   |     +------------+                                            |
-   |     |   ALARM    |<---+  Reset yok / yangin suruyor           |
-   |     | (KILITLI)  |----+  (sensor arizasi olsa bile            |
-   |     | LED=1 BUZ=1|        ALARM aktif kalir, FLT=1 olur)      |
-   |     | FLT=ariza  |--------------------------------------------+
-   |     +------------+  Reset butonu + yangin bitti + fault_mask != 0x00
+   |       |  |  +--- esik asildi (1/3, 2/3): streak++         |     ^
+   |       +--+       esik alti: streak = 0                    |     |
+   |          |                                                |     |
+   |          | esik asildi (3/3 ardisik)       tek arizada    |     |
+   |          | (saglam sensorle 3/3 dahil)     saglam sensor  |     |
+   |          v                                 3/3 asildi     |     |
+   |     +------------+ <--------------------------------------+     |
+   |     |   ALARM    |<---+  Reset yok / yangin suruyor /           |
+   |     | (0xA5)     |----+  toplam korluk (fail-closed reset)      |
+   |     | (KILITLI)  |       (sensor arizasi olsa bile ALARM        |
+   |     | LED=1 BUZ=1|        aktif kalir, FLT=1 olur)              |
+   |     | FLT=ariza  |----------------------------------------------+
+   |     +------------+  Reset + en az 1 saglam sensor esik alti + fault_mask != 0x00
    |           |
    +-----------+
      Reset butonu + yangin bitti + fault_mask == 0x00
@@ -137,7 +148,7 @@ Sistem standart C11 derleyicisi (`cc` / `clang` / `gcc`) ve `make` araci ile `-s
 make test
 ```
 
-Beklenen sonuc: 8/8 test grubunun tamamindan `[PASS]` ve 0 derleyici uyarisi.
+Beklenen sonuc: 12/12 test grubunun tamamindan `[PASS]` ve 0 derleyici uyarisi.
 
 ### 13 Adimlik Simulasyonu Calistirma
 

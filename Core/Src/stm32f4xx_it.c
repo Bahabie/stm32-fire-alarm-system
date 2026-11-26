@@ -7,32 +7,27 @@ extern TIM_HandleTypeDef htim2;
 
 void NMI_Handler(void)
 {
-    while (1) {
-    }
+    Fault_Trap();
 }
 
 void HardFault_Handler(void)
 {
-    while (1) {
-    }
+    Fault_Trap();
 }
 
 void MemManage_Handler(void)
 {
-    while (1) {
-    }
+    Fault_Trap();
 }
 
 void BusFault_Handler(void)
 {
-    while (1) {
-    }
+    Fault_Trap();
 }
 
 void UsageFault_Handler(void)
 {
-    while (1) {
-    }
+    Fault_Trap();
 }
 
 void SysTick_Handler(void)

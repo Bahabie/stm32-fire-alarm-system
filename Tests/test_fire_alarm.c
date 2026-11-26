@@ -67,7 +67,7 @@ static bool test_adc_conversions_and_thresholds(void)
     /* Smoke scaling: 200 mV -> 0 ppm, 3000 mV -> 1000 ppm */
     ASSERT_EQ_INT(0, fire_alarm_adc_to_smoke_ppm(0U));
     ASSERT_EQ_INT(0, fire_alarm_adc_to_smoke_ppm(200U));
-    ASSERT_EQ_INT(0, fire_alarm_adc_to_smoke_ppm(249U));   /* 200 mV */
+    ASSERT_EQ_INT(0, fire_alarm_adc_to_smoke_ppm(249U));    /* 200 mV */
     ASSERT_EQ_INT(299, fire_alarm_adc_to_smoke_ppm(1290U)); /* 1039 mV: just below 300 ppm */
     ASSERT_EQ_INT(300, fire_alarm_adc_to_smoke_ppm(1291U)); /* 1040 mV: exact 300 ppm */
     ASSERT_EQ_INT(432, fire_alarm_adc_to_smoke_ppm(1750U)); /* 1410 mV */
@@ -164,13 +164,24 @@ static bool test_false_alarm_rejection(void)
     ASSERT_EQ_INT(0, ctx.alarm_streak);
     ASSERT_TRUE(!ctx.outputs.alarm_led_on);
 
-    /* 2 high readings followed by sensor fault -> FAULT and streak reset */
+    /* 2 high readings followed by single fault with healthy sensor sub-threshold -> FAULT and streak reset */
     ASSERT_EQ_INT(FIRE_STATE_NORMAL, fire_alarm_process_sample(&ctx, &high_smoke));
     ASSERT_EQ_INT(FIRE_STATE_NORMAL, fire_alarm_process_sample(&ctx, &high_smoke));
     ASSERT_EQ_INT(2, ctx.alarm_streak);
 
-    const fire_sensor_input_t fault_in = {100U, 1500U, true};
-    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &fault_in));
+    const fire_sensor_input_t single_fault_cool = {100U, 930U, true};
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &single_fault_cool));
+    ASSERT_EQ_INT(0, ctx.alarm_streak);
+    ASSERT_TRUE(!ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(!ctx.outputs.buzzer_on);
+
+    /* 2 high readings followed by total sensor failure -> FAULT and streak reset */
+    ASSERT_EQ_INT(FIRE_STATE_NORMAL, fire_alarm_process_sample(&ctx, &high_smoke));
+    ASSERT_EQ_INT(FIRE_STATE_NORMAL, fire_alarm_process_sample(&ctx, &high_smoke));
+    ASSERT_EQ_INT(2, ctx.alarm_streak);
+
+    const fire_sensor_input_t both_fault = {100U, 4000U, true};
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &both_fault));
     ASSERT_EQ_INT(0, ctx.alarm_streak);
     ASSERT_TRUE(!ctx.outputs.alarm_led_on);
     ASSERT_TRUE(!ctx.outputs.buzzer_on);
@@ -346,6 +357,182 @@ static bool test_negative_temp_and_telemetry_formatting(void)
     return true;
 }
 
+static bool test_single_sensor_fault_does_not_blind_healthy_sensor(void)
+{
+    fire_alarm_ctx_t ctx;
+    fire_alarm_init(&ctx);
+
+    /* Smoke sensor broken (<200), healthy temp sensor exceeds 55.0 C (68.4 C) */
+    const fire_sensor_input_t smoke_fault_hot_temp = {50U, 1470U, true};
+
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &smoke_fault_hot_temp));
+    ASSERT_EQ_INT(1, ctx.alarm_streak);
+    ASSERT_EQ_INT(FAULT_SMOKE_SENSOR, ctx.fault_mask);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+    ASSERT_TRUE(!ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(!ctx.outputs.buzzer_on);
+
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &smoke_fault_hot_temp));
+    ASSERT_EQ_INT(2, ctx.alarm_streak);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+    ASSERT_TRUE(!ctx.outputs.alarm_led_on);
+
+    /* 3rd consecutive over-threshold sample on healthy temp sensor triggers ALARM */
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, fire_alarm_process_sample(&ctx, &smoke_fault_hot_temp));
+    ASSERT_EQ_INT(3, ctx.alarm_streak);
+    ASSERT_EQ_INT(FAULT_SMOKE_SENSOR, ctx.fault_mask);
+    ASSERT_TRUE(ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    /* Symmetric case: temp sensor shorted (>3900), healthy smoke sensor >= 300 ppm */
+    fire_alarm_init(&ctx);
+    const fire_sensor_input_t temp_fault_high_smoke = {1500U, 4000U, true};
+
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &temp_fault_high_smoke));
+    ASSERT_EQ_INT(1, ctx.alarm_streak);
+    ASSERT_EQ_INT(FAULT_TEMP_SENSOR, ctx.fault_mask);
+
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &temp_fault_high_smoke));
+    ASSERT_EQ_INT(2, ctx.alarm_streak);
+
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, fire_alarm_process_sample(&ctx, &temp_fault_high_smoke));
+    ASSERT_EQ_INT(3, ctx.alarm_streak);
+    ASSERT_TRUE(ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    return true;
+}
+
+static bool test_fail_closed_reset_on_blindness_and_null(void)
+{
+    fire_alarm_ctx_t ctx;
+    fire_alarm_init(&ctx);
+
+    const fire_sensor_input_t fire_in = {1750U, 1470U, true};
+    for (int i = 0; i < 3; i++) {
+        (void)fire_alarm_process_sample(&ctx, &fire_in);
+    }
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, ctx.state);
+
+    /* NULL input must fail closed and reject reset */
+    ASSERT_EQ_INT(FIRE_RESET_REJECTED_CONDITION_ACTIVE, fire_alarm_try_reset(&ctx, NULL));
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, ctx.state);
+    ASSERT_TRUE(ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(ctx.outputs.buzzer_on);
+
+    /* Both sensors faulted must fail closed and reject reset */
+    const fire_sensor_input_t both_fault = {50U, 4000U, true};
+    ASSERT_EQ_INT(FIRE_RESET_REJECTED_CONDITION_ACTIVE,
+                  fire_alarm_try_reset(&ctx, &both_fault));
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, ctx.state);
+    ASSERT_EQ_INT((FAULT_SMOKE_SENSOR | FAULT_TEMP_SENSOR), ctx.fault_mask);
+    ASSERT_TRUE(ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    /* ADC failure must fail closed and reject reset */
+    const fire_sensor_input_t adc_fail = {500U, 930U, false};
+    ASSERT_EQ_INT(FIRE_RESET_REJECTED_CONDITION_ACTIVE,
+                  fire_alarm_try_reset(&ctx, &adc_fail));
+    ASSERT_EQ_INT(FIRE_STATE_ALARM, ctx.state);
+    ASSERT_EQ_INT(FAULT_ADC_READ, ctx.fault_mask);
+    ASSERT_TRUE(ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    /* Single sensor fault with healthy sensor sub-threshold clears to FAULT */
+    const fire_sensor_input_t one_fault_cool = {50U, 930U, true};
+    ASSERT_EQ_INT(FIRE_RESET_CLEARED_TO_FAULT,
+                  fire_alarm_try_reset(&ctx, &one_fault_cool));
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, ctx.state);
+    ASSERT_EQ_INT(FAULT_SMOKE_SENSOR, ctx.fault_mask);
+    ASSERT_TRUE(!ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(!ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    return true;
+}
+
+static bool test_corrupted_state_recovery_to_fault(void)
+{
+    fire_alarm_ctx_t ctx;
+    fire_alarm_init(&ctx);
+
+    /* Verify high Hamming-distance enum encodings */
+    ASSERT_EQ_INT(0x5A, FIRE_STATE_NORMAL);
+    ASSERT_EQ_INT(0xA5, FIRE_STATE_ALARM);
+    ASSERT_EQ_INT(0x3C, FIRE_STATE_FAULT);
+
+    const fire_sensor_input_t normal_in = {500U, 930U, true};
+
+    /* Corrupted state during process_sample must recover safely to FAULT */
+    ctx.state        = (fire_alarm_state_t)0xFFU;
+    ctx.alarm_streak = 2U;
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, fire_alarm_process_sample(&ctx, &normal_in));
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, ctx.state);
+    ASSERT_EQ_INT(0, ctx.alarm_streak);
+    ASSERT_TRUE(!ctx.outputs.alarm_led_on);
+    ASSERT_TRUE(!ctx.outputs.buzzer_on);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    /* Subsequent normal sample returns cleanly to NORMAL */
+    ASSERT_EQ_INT(FIRE_STATE_NORMAL, fire_alarm_process_sample(&ctx, &normal_in));
+    ASSERT_TRUE(!ctx.outputs.fault_led_on);
+
+    /* Corrupted state during try_reset must also transition safely to FAULT */
+    ctx.state = (fire_alarm_state_t)0x00U;
+    ASSERT_EQ_INT(FIRE_RESET_NOT_IN_ALARM, fire_alarm_try_reset(&ctx, &normal_in));
+    ASSERT_EQ_INT(FIRE_STATE_FAULT, ctx.state);
+    ASSERT_TRUE(ctx.outputs.fault_led_on);
+
+    return true;
+}
+
+static bool test_telemetry_truncation_and_subzero_edge_cases(void)
+{
+    fire_alarm_ctx_t ctx;
+    char full_buf[TELEMETRY_BUF_SIZE];
+    char small_buf[TELEMETRY_BUF_SIZE];
+
+    fire_alarm_init(&ctx);
+
+    /* Verify -9..-1 deci-Celsius values all preserve the '-' sign */
+    const int16_t subzero_cases[] = {-9, -5, -1};
+    const char *expected_tokens[] = {"TEMP: -0.9 C", "TEMP: -0.5 C", "TEMP: -0.1 C"};
+    for (size_t i = 0U; i < (sizeof(subzero_cases) / sizeof(subzero_cases[0])); i++) {
+        ctx.last_temp_deci_c = subzero_cases[i];
+        int len = fire_alarm_format_telemetry(&ctx, 7U, full_buf, sizeof(full_buf));
+        ASSERT_TRUE(len > 0);
+        ASSERT_TRUE(strstr(full_buf, expected_tokens[i]) != NULL);
+    }
+
+    /* Exact buffer truncation boundary: exact_len fails (-1), exact_len + 1 succeeds */
+    const fire_sensor_input_t sample = {500U, 620U, true};
+    (void)fire_alarm_process_sample(&ctx, &sample);
+
+    int exact_len = fire_alarm_format_telemetry(&ctx, 42U, full_buf, sizeof(full_buf));
+    ASSERT_TRUE(exact_len > 0);
+    ASSERT_EQ_INT((int)strlen(full_buf), exact_len);
+
+    ASSERT_EQ_INT(-1, fire_alarm_format_telemetry(&ctx, 42U, small_buf, (size_t)exact_len));
+    ASSERT_EQ_INT(-1, fire_alarm_format_telemetry(&ctx, 42U, small_buf, 1U));
+    ASSERT_EQ_INT('\0', small_buf[0]);
+
+    int fit_len = fire_alarm_format_telemetry(&ctx, 42U, small_buf, (size_t)exact_len + 1U);
+    ASSERT_EQ_INT(exact_len, fit_len);
+    ASSERT_EQ_INT(0, strcmp(full_buf, small_buf));
+
+    /* Reset event string helper mapping */
+    ASSERT_TRUE(fire_alarm_reset_event_to_str(FIRE_RESET_NOT_IN_ALARM) == NULL);
+    ASSERT_TRUE(fire_alarm_reset_event_to_str(FIRE_RESET_REJECTED_CONDITION_ACTIVE) != NULL);
+    ASSERT_TRUE(fire_alarm_reset_event_to_str(FIRE_RESET_CLEARED_TO_NORMAL) != NULL);
+    ASSERT_TRUE(fire_alarm_reset_event_to_str(FIRE_RESET_CLEARED_TO_FAULT) != NULL);
+
+    return true;
+}
+
 int main(void)
 {
     (void)printf("=== Fire Alarm Unit Test Suite ===\n");
@@ -358,6 +545,10 @@ int main(void)
     RUN_TEST(test_latched_alarm_and_reset_behavior);
     RUN_TEST(test_sensor_disconnect_during_alarm);
     RUN_TEST(test_negative_temp_and_telemetry_formatting);
+    RUN_TEST(test_single_sensor_fault_does_not_blind_healthy_sensor);
+    RUN_TEST(test_fail_closed_reset_on_blindness_and_null);
+    RUN_TEST(test_corrupted_state_recovery_to_fault);
+    RUN_TEST(test_telemetry_truncation_and_subzero_edge_cases);
 
     (void)printf("\nSummary: %d/%d tests passed.\n",
                  g_tests_run - g_tests_failed,

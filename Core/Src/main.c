@@ -1,9 +1,8 @@
 #include "main.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 
 #ifndef SIMULATION_MODE
 
@@ -16,6 +15,7 @@ static uint32_t         g_elapsed_sec = 0U;
 
 static volatile uint8_t  g_timer_1s_flag   = 0U;
 static volatile uint8_t  g_reset_btn_flag  = 0U;
+static volatile uint8_t  g_reset_irq_muted = 0U;
 static volatile uint32_t g_last_reset_tick = (uint32_t)(0U - RESET_DEBOUNCE_MS);
 
 static void SystemClock_Config(void);
@@ -27,12 +27,16 @@ static void MX_USART2_UART_Init(void);
 static bool ADC_ReadChannel(uint32_t channel, uint16_t *out_value);
 static void Sensors_Read(fire_sensor_input_t *input);
 static void Outputs_Apply(const fire_outputs_t *outputs);
-static void UART_SendLine(const char *text);
+static void UART_SendBytes(const uint8_t *data, size_t len);
+static void UART_SendTextWithCrlf(const char *text, char *buf, size_t max_payload);
+
+#define UART_SEND_LITERAL(lit) UART_SendBytes((const uint8_t *)(lit), sizeof(lit) - 1U)
 
 int main(void)
 {
     HAL_Init();
     SystemClock_Config();
+    HAL_NVIC_SetPriority(SysTick_IRQn, 0U, 0U);
 
     MX_GPIO_Init();
     MX_ADC1_Init();
@@ -42,33 +46,44 @@ int main(void)
     fire_alarm_init(&g_fire_ctx);
     Outputs_Apply(&g_fire_ctx.outputs);
 
-    UART_SendLine("[INFO] STM32 Fire Alarm Control System initialized.");
+    __HAL_GPIO_EXTI_CLEAR_IT(RESET_BTN_Pin);
+    HAL_NVIC_ClearPendingIRQ(RESET_BTN_EXTI_IRQn);
+    HAL_NVIC_EnableIRQ(RESET_BTN_EXTI_IRQn);
+
+    UART_SEND_LITERAL("[INFO] STM32 Fire Alarm Control System initialized.\r\n");
 
     __HAL_TIM_CLEAR_FLAG(&htim2, TIM_FLAG_UPDATE);
     if (HAL_TIM_Base_Start_IT(&htim2) != HAL_OK) {
         Error_Handler();
     }
 
-    char tx_buf[TELEMETRY_BUF_SIZE];
+    char tx_buf[TELEMETRY_BUF_SIZE + 2U];
 
     while (1) {
+        if ((g_reset_irq_muted != 0U) &&
+            ((uint32_t)(HAL_GetTick() - g_last_reset_tick) >= RESET_DEBOUNCE_MS)) {
+            g_reset_irq_muted = 0U;
+            __HAL_GPIO_EXTI_CLEAR_IT(RESET_BTN_Pin);
+            HAL_NVIC_ClearPendingIRQ(RESET_BTN_EXTI_IRQn);
+            HAL_NVIC_EnableIRQ(RESET_BTN_EXTI_IRQn);
+        }
+
         if (g_reset_btn_flag != 0U) {
             __disable_irq();
             g_reset_btn_flag = 0U;
             __enable_irq();
 
-            fire_sensor_input_t fresh_input;
-            Sensors_Read(&fresh_input);
+            if (g_fire_ctx.state == FIRE_STATE_ALARM) {
+                fire_sensor_input_t fresh_input;
+                Sensors_Read(&fresh_input);
 
-            fire_reset_result_t res = fire_alarm_try_reset(&g_fire_ctx, &fresh_input);
-            Outputs_Apply(&g_fire_ctx.outputs);
+                fire_reset_result_t res = fire_alarm_try_reset(&g_fire_ctx, &fresh_input);
+                Outputs_Apply(&g_fire_ctx.outputs);
 
-            if (res == FIRE_RESET_REJECTED_CONDITION_ACTIVE) {
-                UART_SendLine("[EVENT] Reset reddedildi: Alarm kosullari devam ediyor.");
-            } else if (res == FIRE_RESET_CLEARED_TO_NORMAL) {
-                UART_SendLine("[EVENT] Reset basarili: Sistem NORMAL durumuna dondu.");
-            } else if (res == FIRE_RESET_CLEARED_TO_FAULT) {
-                UART_SendLine("[EVENT] Reset sonrasi sensor arizasi tespit edildi: Sistem FAULT durumuna gecti.");
+                const char *event_msg = fire_alarm_reset_event_to_str(res);
+                if (event_msg != NULL) {
+                    UART_SendTextWithCrlf(event_msg, tx_buf, TELEMETRY_BUF_SIZE);
+                }
             }
         }
 
@@ -86,19 +101,29 @@ int main(void)
             int len = fire_alarm_format_telemetry(&g_fire_ctx,
                                                   g_elapsed_sec,
                                                   tx_buf,
-                                                  sizeof(tx_buf));
-            if (len > 0) {
-                UART_SendLine(tx_buf);
+                                                  TELEMETRY_BUF_SIZE);
+            if ((len > 0) && ((size_t)len < TELEMETRY_BUF_SIZE)) {
+                tx_buf[len++] = '\r';
+                tx_buf[len++] = '\n';
+                UART_SendBytes((const uint8_t *)tx_buf, (size_t)len);
             }
 
             g_elapsed_sec++;
         }
+
+        /* Sleep until next IRQ (TIM2, EXTI, or SysTick) when no flags are pending. */
+        __disable_irq();
+        if ((g_reset_btn_flag == 0U) && (g_timer_1s_flag == 0U)) {
+            __DSB();
+            __WFI();
+        }
+        __enable_irq();
     }
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
-    if (htim->Instance == TIM2) {
+    if ((htim != NULL) && (htim->Instance == TIM2)) {
         g_timer_1s_flag = 1U;
     }
 }
@@ -110,12 +135,18 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
         if ((uint32_t)(now - g_last_reset_tick) >= RESET_DEBOUNCE_MS) {
             g_last_reset_tick = now;
             g_reset_btn_flag  = 1U;
+            g_reset_irq_muted = 1U;
+            HAL_NVIC_DisableIRQ(RESET_BTN_EXTI_IRQn);
         }
     }
 }
 
 static bool ADC_ReadChannel(uint32_t channel, uint16_t *out_value)
 {
+    if (out_value == NULL) {
+        return false;
+    }
+
     ADC_ChannelConfTypeDef sConfig = {0};
 
     sConfig.Channel      = channel;
@@ -136,12 +167,21 @@ static bool ADC_ReadChannel(uint32_t channel, uint16_t *out_value)
         ok         = true;
     }
 
-    (void)HAL_ADC_Stop(&hadc1);
+    if (HAL_ADC_Stop(&hadc1) != HAL_OK) {
+        ok = false;
+        (void)HAL_ADC_DeInit(&hadc1);
+        (void)HAL_ADC_Init(&hadc1);
+    }
+
     return ok;
 }
 
 static void Sensors_Read(fire_sensor_input_t *input)
 {
+    if (input == NULL) {
+        return;
+    }
+
     uint16_t smoke_raw = 0U;
     uint16_t temp_raw  = 0U;
 
@@ -155,6 +195,10 @@ static void Sensors_Read(fire_sensor_input_t *input)
 
 static void Outputs_Apply(const fire_outputs_t *outputs)
 {
+    if (outputs == NULL) {
+        return;
+    }
+
     HAL_GPIO_WritePin(ALARM_LED_GPIO_Port,
                       ALARM_LED_Pin,
                       outputs->alarm_led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -168,18 +212,35 @@ static void Outputs_Apply(const fire_outputs_t *outputs)
                       outputs->fault_led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-static void UART_SendLine(const char *text)
+static void UART_SendBytes(const uint8_t *data, size_t len)
 {
-    size_t len = strlen(text);
-    if (len > 0U) {
-        (void)HAL_UART_Transmit(&huart2,
-                                (uint8_t *)text,
-                                (uint16_t)len,
-                                UART_TX_TIMEOUT_MS);
+    if ((data == NULL) || (len == 0U) || (len > (TELEMETRY_BUF_SIZE + 2U))) {
+        return;
     }
 
-    static const uint8_t crlf[2] = {'\r', '\n'};
-    (void)HAL_UART_Transmit(&huart2, (uint8_t *)crlf, 2U, UART_TX_TIMEOUT_MS);
+    if (HAL_UART_Transmit(&huart2,
+                          (uint8_t *)data,
+                          (uint16_t)len,
+                          UART_TX_TIMEOUT_MS) != HAL_OK) {
+        (void)HAL_UART_AbortTransmit(&huart2);
+    }
+}
+
+static void UART_SendTextWithCrlf(const char *text, char *buf, size_t max_payload)
+{
+    if ((text == NULL) || (buf == NULL) || (max_payload == 0U)) {
+        return;
+    }
+
+    size_t len = 0U;
+    while ((len < max_payload) && (text[len] != '\0')) {
+        buf[len] = text[len];
+        len++;
+    }
+
+    buf[len++] = '\r';
+    buf[len++] = '\n';
+    UART_SendBytes((const uint8_t *)buf, len);
 }
 
 /*
@@ -195,7 +256,6 @@ static void SystemClock_Config(void)
     RCC_OscInitTypeDef RCC_OscInitStruct = {0};
     RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
 
-    __HAL_RCC_PWR_CLK_ENABLE();
     __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE2);
 
     RCC_OscInitStruct.OscillatorType      = RCC_OSCILLATORTYPE_HSI;
@@ -226,20 +286,26 @@ static void MX_GPIO_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
 
-    __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_GPIOC_CLK_ENABLE();
 
     /* Drive outputs LOW before enabling push-pull drivers to avoid startup glitches. */
-    HAL_GPIO_WritePin(GPIOB,
-                      ALARM_LED_Pin | BUZZER_Pin | FAULT_LED_Pin,
-                      GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(ALARM_LED_GPIO_Port, ALARM_LED_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(BUZZER_GPIO_Port, BUZZER_Pin, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(FAULT_LED_GPIO_Port, FAULT_LED_Pin, GPIO_PIN_RESET);
 
-    GPIO_InitStruct.Pin   = ALARM_LED_Pin | BUZZER_Pin | FAULT_LED_Pin;
     GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull  = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    GPIO_InitStruct.Pin = ALARM_LED_Pin;
+    HAL_GPIO_Init(ALARM_LED_GPIO_Port, &GPIO_InitStruct);
+
+    GPIO_InitStruct.Pin = BUZZER_Pin;
+    HAL_GPIO_Init(BUZZER_GPIO_Port, &GPIO_InitStruct);
+
+    GPIO_InitStruct.Pin = FAULT_LED_Pin;
+    HAL_GPIO_Init(FAULT_LED_GPIO_Port, &GPIO_InitStruct);
 
     GPIO_InitStruct.Pin  = RESET_BTN_Pin;
     GPIO_InitStruct.Mode = GPIO_MODE_IT_FALLING;
@@ -247,7 +313,6 @@ static void MX_GPIO_Init(void)
     HAL_GPIO_Init(RESET_BTN_GPIO_Port, &GPIO_InitStruct);
 
     HAL_NVIC_SetPriority(RESET_BTN_EXTI_IRQn, 2U, 0U);
-    HAL_NVIC_EnableIRQ(RESET_BTN_EXTI_IRQn);
 }
 
 static void MX_ADC1_Init(void)
@@ -305,7 +370,7 @@ static void MX_USART2_UART_Init(void)
     huart2.Init.WordLength   = UART_WORDLENGTH_8B;
     huart2.Init.StopBits     = UART_STOPBITS_1;
     huart2.Init.Parity       = UART_PARITY_NONE;
-    huart2.Init.Mode         = UART_MODE_TX_RX;
+    huart2.Init.Mode         = UART_MODE_TX;
     huart2.Init.HwFlowCtl    = UART_HWCONTROL_NONE;
     huart2.Init.OverSampling = UART_OVERSAMPLING_16;
 
@@ -314,15 +379,30 @@ static void MX_USART2_UART_Init(void)
     }
 }
 
-void Error_Handler(void)
+void Fault_Trap(void)
 {
     __disable_irq();
-    HAL_GPIO_WritePin(FAULT_LED_GPIO_Port, FAULT_LED_Pin, GPIO_PIN_SET);
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+    (void)RCC->AHB1ENR;
+
+    /* Configure PB2 (FAULT_LED_Pin) as push-pull output and assert HIGH directly. */
+    FAULT_LED_GPIO_Port->MODER =
+        (FAULT_LED_GPIO_Port->MODER & ~(3UL << (2U * 2U))) | (1UL << (2U * 2U));
+    FAULT_LED_GPIO_Port->OTYPER &= ~((uint32_t)FAULT_LED_Pin);
+    FAULT_LED_GPIO_Port->BSRR    = (uint32_t)FAULT_LED_Pin;
+
     while (1) {
     }
 }
 
-#else /* SIMULATION_MODE */
+void Error_Handler(void)
+{
+    Fault_Trap();
+}
+
+#elif defined(SIMULATION_MODE) && !defined(__arm__)
+
+#include <stdio.h>
 
 void Error_Handler(void)
 {
@@ -346,4 +426,6 @@ int main(void)
     return 0;
 }
 
+#else
+#error "SIMULATION_MODE must not be enabled for ARM targets."
 #endif /* SIMULATION_MODE */

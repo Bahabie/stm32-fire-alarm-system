@@ -1,12 +1,42 @@
 #include "fire_alarm.h"
 #include "board_config.h"
 
-#include <stdio.h>
+_Static_assert(ADC_FAULT_LOW_THRESHOLD < ADC_FAULT_HIGH_THRESHOLD,
+               "Invalid live-zero ADC bounds");
+_Static_assert(ADC_FAULT_HIGH_THRESHOLD <= ADC_MAX_COUNTS,
+               "ADC_FAULT_HIGH_THRESHOLD exceeds 12-bit max");
+_Static_assert(SMOKE_MAX_MV > SMOKE_MIN_MV,
+               "SMOKE_MAX_MV must exceed SMOKE_MIN_MV");
+_Static_assert(TELEMETRY_BUF_SIZE >= 120U,
+               "TELEMETRY_BUF_SIZE too small for telemetry frame");
+_Static_assert((APB1_TIMER_CLK_HZ / ((uint32_t)(TIM2_PRESCALER + 1U) *
+                                     (uint32_t)(TIM2_PERIOD + 1U))) == 1UL,
+               "TIM2 prescaler/period must produce 1 Hz update rate");
+_Static_assert((APB1_TIMER_CLK_HZ % ((uint32_t)(TIM2_PRESCALER + 1U) *
+                                     (uint32_t)(TIM2_PERIOD + 1U))) == 0UL,
+               "TIM2 1 Hz clock division must be exact");
+
+static bool fire_alarm_state_is_valid(fire_alarm_state_t state)
+{
+    return (state == FIRE_STATE_NORMAL) ||
+           (state == FIRE_STATE_ALARM)  ||
+           (state == FIRE_STATE_FAULT);
+}
+
+static bool fire_alarm_all_sensors_faulted(const fire_alarm_ctx_t *ctx)
+{
+    return (!ctx->last_adc_ok) ||
+           ((ctx->fault_mask & (FAULT_SMOKE_SENSOR | FAULT_TEMP_SENSOR)) ==
+            (FAULT_SMOKE_SENSOR | FAULT_TEMP_SENSOR));
+}
 
 static void fire_alarm_update_outputs(fire_alarm_ctx_t *ctx)
 {
+    bool state_valid  = fire_alarm_state_is_valid(ctx->state);
     bool alarm_active = (ctx->state == FIRE_STATE_ALARM);
-    bool fault_active = (ctx->state == FIRE_STATE_FAULT) || (ctx->fault_mask != FAULT_NONE);
+    bool fault_active = (!state_valid) ||
+                        (ctx->state == FIRE_STATE_FAULT) ||
+                        (ctx->fault_mask != FAULT_NONE);
 
     ctx->outputs.alarm_led_on = alarm_active;
     ctx->outputs.buzzer_on    = alarm_active;
@@ -54,14 +84,9 @@ void fire_alarm_init(fire_alarm_ctx_t *ctx)
         return;
     }
 
-    ctx->state            = FIRE_STATE_NORMAL;
-    ctx->alarm_streak     = 0U;
-    ctx->fault_mask       = FAULT_NONE;
-    ctx->last_smoke_adc   = 0U;
-    ctx->last_temp_adc    = 0U;
-    ctx->last_smoke_ppm   = 0U;
-    ctx->last_temp_deci_c = 0;
-    ctx->last_adc_ok      = true;
+    *ctx             = (fire_alarm_ctx_t){0};
+    ctx->state       = FIRE_STATE_NORMAL;
+    ctx->last_adc_ok = true;
 
     fire_alarm_update_outputs(ctx);
 }
@@ -127,6 +152,12 @@ fire_alarm_state_t fire_alarm_process_sample(fire_alarm_ctx_t *ctx,
         return FIRE_STATE_FAULT;
     }
 
+    bool state_corrupted = !fire_alarm_state_is_valid(ctx->state);
+    if (state_corrupted) {
+        ctx->state        = FIRE_STATE_FAULT;
+        ctx->alarm_streak = 0U;
+    }
+
     if (input == NULL) {
         fire_sensor_input_t failed_input = {0U, 0U, false};
         fire_alarm_store_sample(ctx, &failed_input);
@@ -144,15 +175,15 @@ fire_alarm_state_t fire_alarm_process_sample(fire_alarm_ctx_t *ctx,
         return ctx->state;
     }
 
-    if (ctx->fault_mask != FAULT_NONE) {
+    /*
+     * Only suspend fire detection when all sensor inputs are unavailable.
+     * A single-sensor fault must not blind the remaining healthy sensor.
+     */
+    if (fire_alarm_all_sensors_faulted(ctx)) {
         ctx->state        = FIRE_STATE_FAULT;
         ctx->alarm_streak = 0U;
         fire_alarm_update_outputs(ctx);
         return ctx->state;
-    }
-
-    if (ctx->state == FIRE_STATE_FAULT) {
-        ctx->state = FIRE_STATE_NORMAL;
     }
 
     if (fire_alarm_threshold_exceeded(ctx)) {
@@ -161,11 +192,16 @@ fire_alarm_state_t fire_alarm_process_sample(fire_alarm_ctx_t *ctx,
         }
         if (ctx->alarm_streak >= ALARM_CONFIRM_COUNT) {
             ctx->state = FIRE_STATE_ALARM;
+            fire_alarm_update_outputs(ctx);
+            return ctx->state;
         }
     } else {
         ctx->alarm_streak = 0U;
     }
 
+    ctx->state = (state_corrupted || (ctx->fault_mask != FAULT_NONE))
+                     ? FIRE_STATE_FAULT
+                     : FIRE_STATE_NORMAL;
     fire_alarm_update_outputs(ctx);
     return ctx->state;
 }
@@ -177,15 +213,28 @@ fire_reset_result_t fire_alarm_try_reset(fire_alarm_ctx_t *ctx,
         return FIRE_RESET_NOT_IN_ALARM;
     }
 
+    if (!fire_alarm_state_is_valid(ctx->state)) {
+        ctx->state        = FIRE_STATE_FAULT;
+        ctx->alarm_streak = 0U;
+        fire_alarm_update_outputs(ctx);
+        return FIRE_RESET_NOT_IN_ALARM;
+    }
+
     if (ctx->state != FIRE_STATE_ALARM) {
         return FIRE_RESET_NOT_IN_ALARM;
     }
 
-    if (current_input != NULL) {
-        fire_alarm_store_sample(ctx, current_input);
+    /* Fail closed when no fresh sensor snapshot is provided. */
+    if (current_input == NULL) {
+        ctx->alarm_streak = ALARM_CONFIRM_COUNT;
+        fire_alarm_update_outputs(ctx);
+        return FIRE_RESET_REJECTED_CONDITION_ACTIVE;
     }
 
-    if (fire_alarm_threshold_exceeded(ctx)) {
+    fire_alarm_store_sample(ctx, current_input);
+
+    /* Fail closed when total sensor blindness or active fire condition exists. */
+    if (fire_alarm_all_sensors_faulted(ctx) || fire_alarm_threshold_exceeded(ctx)) {
         ctx->alarm_streak = ALARM_CONFIRM_COUNT;
         fire_alarm_update_outputs(ctx);
         return FIRE_RESET_REJECTED_CONDITION_ACTIVE;
@@ -218,6 +267,120 @@ const char *fire_alarm_state_to_str(fire_alarm_state_t state)
     }
 }
 
+const char *fire_alarm_reset_event_to_str(fire_reset_result_t res)
+{
+    switch (res) {
+        case FIRE_RESET_REJECTED_CONDITION_ACTIVE:
+            return "[EVENT] Reset reddedildi: Alarm kosullari devam ediyor.";
+        case FIRE_RESET_CLEARED_TO_NORMAL:
+            return "[EVENT] Reset basarili: Sistem NORMAL durumuna dondu.";
+        case FIRE_RESET_CLEARED_TO_FAULT:
+            return "[EVENT] Reset sonrasi sensor arizasi tespit edildi: "
+                   "Sistem FAULT durumuna gecti.";
+        case FIRE_RESET_NOT_IN_ALARM:
+        default:
+            return NULL;
+    }
+}
+
+typedef struct {
+    char  *buf;
+    size_t cap;
+    size_t pos;
+    bool   ok;
+} fmt_writer_t;
+
+static void fmt_put_char(fmt_writer_t *w, char c)
+{
+    if (!w->ok) {
+        return;
+    }
+    if ((w->pos + 1U) >= w->cap) {
+        w->ok = false;
+        return;
+    }
+    w->buf[w->pos++] = c;
+}
+
+static void fmt_put_str(fmt_writer_t *w, const char *s)
+{
+    while ((*s != '\0') && w->ok) {
+        fmt_put_char(w, *s++);
+    }
+}
+
+static void fmt_put_str_left(fmt_writer_t *w, const char *s, size_t min_width)
+{
+    size_t len = 0U;
+    while (s[len] != '\0') {
+        fmt_put_char(w, s[len]);
+        len++;
+    }
+    while (len < min_width) {
+        fmt_put_char(w, ' ');
+        len++;
+    }
+}
+
+static void fmt_put_uint(fmt_writer_t *w,
+                         uint32_t val,
+                         size_t min_width,
+                         char pad_char)
+{
+    char digits[10];
+    size_t count = 0U;
+
+    do {
+        digits[count++] = (char)('0' + (val % 10U));
+        val /= 10U;
+    } while (val != 0U);
+
+    while (count < min_width) {
+        fmt_put_char(w, pad_char);
+        min_width--;
+    }
+
+    while (count > 0U) {
+        fmt_put_char(w, digits[--count]);
+    }
+}
+
+static void fmt_put_hex_u8(fmt_writer_t *w, uint8_t val)
+{
+    static const char hex_digits[16] = "0123456789ABCDEF";
+    fmt_put_char(w, hex_digits[(val >> 4U) & 0x0FU]);
+    fmt_put_char(w, hex_digits[val & 0x0FU]);
+}
+
+static void fmt_put_temp_deci_c(fmt_writer_t *w, int16_t temp_deci_c, size_t min_width)
+{
+    char tmp[12];
+    fmt_writer_t tw = {tmp, sizeof(tmp), 0U, true};
+
+    /* Compute sign before division so values in -9..-1 keep their '-' sign. */
+    bool is_neg       = (temp_deci_c < 0);
+    uint32_t abs_temp = is_neg ? (uint32_t)(-(int32_t)temp_deci_c)
+                               : (uint32_t)temp_deci_c;
+
+    if (is_neg) {
+        fmt_put_char(&tw, '-');
+    }
+    fmt_put_uint(&tw, abs_temp / 10U, 1U, '0');
+    fmt_put_char(&tw, '.');
+    fmt_put_char(&tw, (char)('0' + (abs_temp % 10U)));
+
+    if (!tw.ok) {
+        w->ok = false;
+        return;
+    }
+    tmp[tw.pos] = '\0';
+
+    for (size_t pad = tw.pos; pad < min_width; pad++) {
+        fmt_put_char(w, ' ');
+    }
+    fmt_put_str(w, tmp);
+}
+
 int fire_alarm_format_telemetry(const fire_alarm_ctx_t *ctx,
                                 uint32_t elapsed_sec,
                                 char *buf,
@@ -227,29 +390,27 @@ int fire_alarm_format_telemetry(const fire_alarm_ctx_t *ctx,
         return -1;
     }
 
-    int32_t temp_val = (int32_t)ctx->last_temp_deci_c;
-    const char *sign = (temp_val < 0) ? "-" : "";
-    int32_t abs_temp = (temp_val < 0) ? -temp_val : temp_val;
+    fmt_writer_t w = {buf, buf_size, 0U, true};
 
-    char temp_str[12];
-    (void)snprintf(temp_str,
-                   sizeof(temp_str),
-                   "%s%ld.%ld",
-                   sign,
-                   (long)(abs_temp / 10),
-                   (long)(abs_temp % 10));
+    fmt_put_str(&w, "[t=");
+    fmt_put_uint(&w, elapsed_sec, 4U, '0');
+    fmt_put_str(&w, "s] STATE:");
+    fmt_put_str_left(&w, fire_alarm_state_to_str(ctx->state), 6U);
+    fmt_put_str(&w, " | SMOKE:");
+    fmt_put_uint(&w, (uint32_t)ctx->last_smoke_ppm, 4U, ' ');
+    fmt_put_str(&w, " ppm (ADC:");
+    fmt_put_uint(&w, (uint32_t)ctx->last_smoke_adc, 4U, ' ');
+    fmt_put_str(&w, ") | TEMP:");
+    fmt_put_temp_deci_c(&w, ctx->last_temp_deci_c, 5U);
+    fmt_put_str(&w, " C (ADC:");
+    fmt_put_uint(&w, (uint32_t)ctx->last_temp_adc, 4U, ' ');
+    fmt_put_str(&w, ") | STREAK:");
+    fmt_put_uint(&w, (uint32_t)ctx->alarm_streak, 1U, '0');
+    fmt_put_char(&w, '/');
+    fmt_put_uint(&w, (uint32_t)ALARM_CONFIRM_COUNT, 1U, '0');
+    fmt_put_str(&w, " | FAULT:0x");
+    fmt_put_hex_u8(&w, ctx->fault_mask);
 
-    return snprintf(buf,
-                    buf_size,
-                    "[t=%04lus] STATE:%-6s | SMOKE:%4u ppm (ADC:%4u) | "
-                    "TEMP:%5s C (ADC:%4u) | STREAK:%u/%u | FAULT:0x%02X",
-                    (unsigned long)elapsed_sec,
-                    fire_alarm_state_to_str(ctx->state),
-                    (unsigned int)ctx->last_smoke_ppm,
-                    (unsigned int)ctx->last_smoke_adc,
-                    temp_str,
-                    (unsigned int)ctx->last_temp_adc,
-                    (unsigned int)ctx->alarm_streak,
-                    (unsigned int)ALARM_CONFIRM_COUNT,
-                    (unsigned int)ctx->fault_mask);
+    buf[w.pos] = '\0';
+    return w.ok ? (int)w.pos : -1;
 }

@@ -9,5 +9,8 @@
 #include "fire_alarm.h"
 
 void Error_Handler(void);
+#ifndef SIMULATION_MODE
+void Fault_Trap(void);
+#endif
 
 #endif /* MAIN_H */
