@@ -352,7 +352,7 @@ static void fmt_put_uint(fmt_writer_t *w,
 
 static void fmt_put_hex_u8(fmt_writer_t *w, uint8_t val)
 {
-    static const char hex_digits[16] = "0123456789ABCDEF";
+    static const char hex_digits[] = "0123456789ABCDEF";
     fmt_put_char(w, hex_digits[(val >> 4U) & 0x0FU]);
     fmt_put_char(w, hex_digits[val & 0x0FU]);
 }
