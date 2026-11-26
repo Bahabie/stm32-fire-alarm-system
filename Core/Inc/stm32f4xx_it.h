@@ -1,3 +1,8 @@
+/*
+ * Copyright (c) 2026 Ali Baha Yorgancioglu. All rights reserved.
+ * License: Evaluation and portfolio review only. No commercial use without permission.
+ */
+
 #ifndef STM32F4XX_IT_H
 #define STM32F4XX_IT_H
 

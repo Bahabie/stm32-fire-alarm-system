@@ -1,5 +1,7 @@
 # STM32 Yangin Algilama ve Alarm Kontrol Sistemi
 
+[![CI](https://github.com/Bahabie/stm32-fire-alarm-system/actions/workflows/ci.yml/badge.svg)](https://github.com/Bahabie/stm32-fire-alarm-system/actions/workflows/ci.yml)
+
 STM32F407 / STM32F446 (SYSCLK = 84 MHz) hedef alinarak gelistirilmis, donanimdan bagimsiz saf C11 is mantigi, STM32 HAL cevre birimi suruculeri, donanimsiz uctan uca simulator ve birim test paketini iceren yangin algilama ve alarm kontrol sistemidir.
 
 ## Sistem Ozeti ve Mimari Kararlar
@@ -190,3 +192,22 @@ Live-Zero Sinirlari: ADC [200 .. 3900]
 
 === Simulasyon tamamlandi (13 adim) ===
 ```
+
+## STM32CubeIDE Entegrasyon Adimlari
+
+1. STM32CubeIDE uzerinde hedef MCU olarak **STM32F407** veya **STM32F446** secilerek bos bir STM32F4 HAL projesi olusturulur (`SYSCLK = 84 MHz`, dahili 16 MHz HSI kaynakli).
+2. Bu depodaki `Core/Inc/` (`board_config.h`, `fire_alarm.h`, `main.h`, `stm32f4xx_it.h`) ve `Core/Src/` (`fire_alarm.c`, `main.c`, `stm32f4xx_hal_msp.c`, `stm32f4xx_it.c`) dosyalari projenin ilgili klasorlerine yerlestirilir ve `Core/Inc` dizini derleyici include yoluna eklenir (`SIMULATION_MODE` tanimlanmamalidir).
+3. `stm32f4xx_hal_conf.h` dosyasinda `HAL_ADC_MODULE_ENABLED`, `HAL_TIM_MODULE_ENABLED`, `HAL_UART_MODULE_ENABLED` ve `HAL_GPIO_MODULE_ENABLED` modullerinin (temel `RCC`, `PWR`, `CORTEX` ve `FLASH` modulleriyle birlikte) etkin oldugu dogrulanir.
+4. `stm32f4xx_hal_conf.h` icinde `TICK_INT_PRIORITY` degeri `0U` olarak ayarlanir (`main.c` icindeki `HAL_NVIC_SetPriority(SysTick_IRQn, 0U, 0U)` ile uyumlu olacak sekilde), boylece `HAL_GetTick()` tabanli zaman asimi ve debounce kontrolleri kesme onceligi cakismasi yasamaz.
+5. Proje C11 standardi (`-std=c11`, `fire_alarm.c` icindeki `_Static_assert` kontrolleri icin) ile derlenip karta yuklenir; `PA2` (`USART2_TX`, 115200 bps, 8N1) uzerinden seri telemetri ciktisi izlenir.
+
+## Uretim Ortami Icin Ileri Seviye Notlar
+
+- **Donanimsal Watchdog (IWDG)**: Ana dongu veya cevre birimi kilitlenmelerine karsi bagimsiz saatli `IWDG` (Independent Watchdog) etkinlestirilmeli, yalnizca saglikli ana dongu turlarinda beslenmeli ve reset kaynagi (`RCC_CSR`) acilista raporlanmalidir.
+- **Non-Blocking UART DMA TX Tamponlamasi**: Mevcut sinirli blocking `HAL_UART_Transmit()` cagrisi yerine halka tampon (ring buffer) destekli `USART2` DMA TX hattina gecilerek seri port aktariminin ana dongu determinizmini etkilemesi onlenmelidir.
+- **Analog Gurultu Filtreleme ve Histerezis**: Saha kosullarindaki EMI/RFI ve sensor dalgalanmalarina karsi donanimsal RC alcak geciren filtreye ek olarak yazilimda coklu ADC ornekleme (moving average / oversampling) ve alarm esiklerinde histerezis (olu bant) uygulanmalidir.
+- **Kalici Ariza/Olay Gunlugu ve Guc Izleme**: Alarm ve ariza gecmisi dahili Flash veya harici EEPROM uzerinde CRC korumali olarak saklanmali, dusuk gerilim tespit mekanizmalari (BOR / PVD) ile guvenli guc gecisleri saglanmalidir.
+
+## Lisans ve Telif Hakki
+
+Bu proje ve ilgili dokumantasyon, yalnizca teknik degerlendirme ve portfolyo incelemesi amaciyla paylasilmaktadir; detaylar icin [LICENSE](LICENSE) dosyasina bakiniz. Telif hakki sahibinin onceden alinmis yazili izni olmadan ticari veya uretim ortaminda kullanimi, kopyalanmasi veya dagitilmasi yasaktir.
